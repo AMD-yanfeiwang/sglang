@@ -2537,6 +2537,9 @@ class Envs:
     # That kernel with the score scale folded into its K Q^T MFMA (no packed fma; row sums on 16x16x128 MFMAs). Q is
     # quantized with a descale, within a factor of two of the usual one, that makes the scale a power of two.
     SGLANG_ROCM_MUSE_EXTEND_FLY_FOLD = EnvBool(False)
+    # With the fold: P = 2^floor(z) (1 + frac(z)) packed to FP8, a conversion instead of exp2. The largest P of a row
+    # stays exact; relative to it the others move by -3.9% .. +2.0% before the pack's rounding.
+    SGLANG_ROCM_MUSE_EXTEND_FLY_PWL = EnvBool(False)
     # gfx1250: prefix-free FP8 extends (full and sliding layers) on the FlyDSL m32x8 kernel over this step's K/V
     # gathered from the cache; =0 keeps the Triton kernel.
     SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY = EnvBool(True)
