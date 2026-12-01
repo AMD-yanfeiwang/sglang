@@ -27,6 +27,10 @@ log2(e) a power of two):
     offset bias - m its C operand, kept in 16 registers. The 32 packed fma of a tile are gone; the max, exp2 and
     FP8 pack are unchanged, so P is the same arithmetic.
   * Row sums accumulate over the whole kernel on two 16x16x128 MFMAs.
+``pwl=True`` (with ``fold``; changes P): P = 2^floor(z) (1 + frac(z)), the chord of 2^z between powers of two,
+packed to FP8 as before. The MFMA forms (z + 127) 2^23, whose conversion to an unsigned integer is that float's
+bits: 64 v_cvt_u32_f32 a tile instead of 64 v_exp_f32. The running max sits at z = 8.75, where the chord is exact
+(2^8 * 1.75 = 448); relative to it, a P is within -3.9% .. +2.0% of exp2 before the pack's rounding.
 See DEVLOG.md for the version history, measurements and dead ends.
 """
 
@@ -60,6 +64,9 @@ LOG2_448 = math.log2(
 SC_TH = 384.0
 SC_TGT = 96.0
 STAGE = 2 * TILE * HD  # K + V bytes of one LDS stage
+# pwl: the running max at z = 8.75, where 2^floor(z) (1 + frac(z)) = 2^8 * 1.75 = 448 exactly
+PWL_BIAS = 8.75
+TWO23 = 8388608.0
 
 
 def _f32(v):
@@ -144,11 +151,18 @@ def _launcher(
     sc_tgt=SC_TGT,
     ppb=1,
     fold=False,
+    pwl=False,
 ):
     # ppb: 16-row blocks per physical page (physical page = 16 ppb tokens; kv_s0 = physical page stride)
     # scheck: sum-checked lazy softmax (no per-tile max)
     # fold: the K Q^T MFMA forms the exponent argument (c is a power of two), row sums on 16x16x128 MFMAs
+    # pwl (needs fold): P = 2^floor(z) (1 + frac(z)) from the bits of the MFMA result instead of exp2
     assert not (fold and (scheck or sub != TILE))
+    assert fold or not pwl
+    # fold: the MFMA result of a score is fold_mul * (s c - m) + fold_tgt, with fold_tgt for a score at the running
+    # max: the exponent argument bias, or with pwl (bias + 127) 2^23, the bits of that P as a float
+    fold_mul = TWO23 if pwl else 1.0
+    fold_tgt = fold_mul * (bias + (127.0 if pwl else 0.0))
     vsum = False  # row sums on the ones-MFMA (True: on the VALU, packed adds)
     exp_scale = float(scale) * LOG2E
     s1w = kv_s1 // 4
@@ -162,7 +176,9 @@ def _launcher(
     class Lds:
         kv: fx.Array[fx.Int8, nbuf * STAGE, 16]
 
-    @flyc.kernel(name="muse_extend_fly_fold" if fold else "muse_extend_fly")
+    @flyc.kernel(
+        name="muse_extend_fly" + ("_fold" if fold else "") + ("_pwl" if pwl else "")
+    )
     def kernel(
         q: fx.Tensor,
         k: fx.Tensor,
@@ -226,10 +242,12 @@ def _launcher(
             fx.Vector.from_elements([fx.Float32(c_s), fx.Float32(c_s)], fx.Float32)
         )
         # fold: c is a power of two up to the rounding of the products above; the biased exponent of the nearest one
-        # is the E8M0 scale of the K Q^T MFMA (127 = 1)
+        # is the E8M0 scale of the K Q^T MFMA (127 = 1), plus 23 for the float bits of pwl
         kq_scale = arith.shrui(
             arith.addi(arith.bitcast(T.i32, c_s), _i32c(0x00400000)), _i32c(23)
         )
+        if fx.const_expr(pwl):
+            kq_scale = arith.addi(kq_scale, _i32c(23))
 
         blk_end = (local * BQ + BQ < q_len).select(local * BQ + BQ, q_len)
         n_tiles = (ctx + blk_end + TILE - 1) // TILE
@@ -454,12 +472,13 @@ def _launcher(
                     # This tile's arguments carry the old offset. d: how far the column's max is above the running
                     # max (0 for a column that stayed below; at the first update thr is M_INIT and the max is taken
                     # as it is). The offset and this tile's arguments move by d, the sums so far shrink by 2^-d.
-                    top = _f32(bias + rescale)
+                    top = _f32(fold_tgt + fold_mul * rescale)
                     d = arith.maximumf(
-                        arith.subf(mxa, _f32(bias)), arith.subf(_to_raw(thr), top)
+                        arith.subf(mxa, _f32(fold_tgt)), arith.subf(_to_raw(thr), top)
                     )
                     alpha = fx.rocdl.exp2(
-                        T.f32, arith.negf(arith.maximumf(d, _f32(0.0)))
+                        T.f32,
+                        arith.mulf(arith.maximumf(d, _f32(0.0)), _f32(-1.0 / fold_mul)),
                     )
                     y0 = arith.subf(_to_raw(_vec(negm, 16)[0]), d)
                     negm = _to_raw(
@@ -498,8 +517,21 @@ def _launcher(
                 ps = []
                 for r in range_constexpr(0, 16, 2):
                     z = zs[t * 8 + r // 2]
-                    ps.append(_to_raw(fx.rocdl.exp2(T.f32, _to_raw(z[0]))))
-                    ps.append(_to_raw(fx.rocdl.exp2(T.f32, _to_raw(z[1]))))
+                    if fx.const_expr(pwl):
+                        # saturating conversion (0 for the -inf of a masked score); the integer read as float bits
+                        # is 2^floor(z) (1 + frac(z))
+                        for e in range_constexpr(2):
+                            u = llvm.call_intrinsic(
+                                T.i32,
+                                "llvm.fptoui.sat.i32.f32",
+                                [_to_raw(z[e])],
+                                [],
+                                [],
+                            )
+                            ps.append(arith.bitcast(T.f32, u))
+                    else:
+                        ps.append(_to_raw(fx.rocdl.exp2(T.f32, _to_raw(z[0]))))
+                        ps.append(_to_raw(fx.rocdl.exp2(T.f32, _to_raw(z[1]))))
                     if fx.const_expr(vsum):
                         pp = fx.Vector.from_elements(
                             [fx.Float32(ps[-2]), fx.Float32(ps[-1])], fx.Float32
@@ -767,7 +799,7 @@ def _launcher(
         thr0 = arith.mulf(_f32(M_INIT + rescale), inv_c)
         l0 = _to_raw(fx.full(2, 0.0, fx.Float32))
         if fx.const_expr(fold):
-            # no offset and no running max yet: the first tile's MFMAs give s c and take the rescale path
+            # no offset and no running max yet: the first tile's MFMAs give fold_mul * s c and take the rescale path
             nm0 = zero16
             thr0 = _f32(M_INIT)
             l0 = zero4
@@ -865,7 +897,7 @@ def muse_extend_attention_fly(
     scale,
     window=0,
     wpe=3,
-    bias=LOG2_448,
+    bias=None,
     rescale=0.0,
     nbuf=2,
     sub=128,
@@ -873,6 +905,7 @@ def muse_extend_attention_fly(
     sc_tgt=400.0,
     sum_check=False,
     fold=False,
+    pwl=False,
 ):
     """Causal full-attention extend: ``out [tokens, heads, 64]`` (BF16) from FP8 ``q`` and the paged FP8 cache
     (same contract as ``muse_extend_gluon.muse_extend_attention``).
@@ -883,8 +916,13 @@ def muse_extend_attention_fly(
     rel-L2 up to ~5% higher than Gluon on peaky test data.
 
     ``fold=True``: the K Q^T MFMA forms the exponent arguments (no packed fma; the same P arithmetic). ``q`` must come
-    from ``quantize_q_fp8(fold=(k_descale, scale))``: any other descale gives wrong scores."""
+    from ``quantize_q_fp8(fold=(k_descale, scale))``: any other descale gives wrong scores.
+    ``pwl=True`` (needs ``fold``): P = 2^floor(z) (1 + frac(z)) packed to FP8, a conversion instead of exp2.
+    ``bias`` (None: log2(448), or 8.75 with ``pwl``): the exponent argument of the running max."""
     import torch
+
+    if bias is None:
+        bias = PWL_BIAS if pwl else LOG2_448
 
     assert window == 0, "sliding window not implemented in the FlyDSL extend kernel"
     n = q.shape[0]
@@ -938,6 +976,7 @@ def muse_extend_attention_fly(
             sc_tgt,
             k_cache.shape[1] // PAGE,
             bool(fold),
+            bool(pwl),
         ),
         q.view(torch.uint8),
         k_cache.view(torch.uint8),

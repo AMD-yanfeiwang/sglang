@@ -1118,6 +1118,10 @@ class AiterAttnBackend(AttentionBackend):
             and fp8_dtype == torch.float8_e4m3fn
             and envs.SGLANG_ROCM_MUSE_EXTEND_FLY_FOLD.get()
         )
+        # with the fold: P from a float conversion instead of exp2
+        self.muse_extend_fly_pwl = (
+            self.muse_extend_fly_fold and envs.SGLANG_ROCM_MUSE_EXTEND_FLY_PWL.get()
+        )
         self.muse_verify_kernels = frozenset(
             name
             for name, env in (
@@ -2052,11 +2056,12 @@ class AiterAttnBackend(AttentionBackend):
             if not self._muse_extend_fp8_logged:
                 self._muse_extend_fp8_logged = True
                 logger.info(
-                    "Muse extend FP8 (a8) for full%s layers, q=%d max_q=%d, fly fold=%s",
+                    "Muse extend FP8 (a8) for full%s layers, q=%d max_q=%d, fly fold=%s pwl=%s",
                     " and sliding" if self.muse_extend_swa_gluon else "",
                     q_u.shape[0],
                     self.forward_metadata.max_q_len,
                     self.muse_extend_fly_fold,
+                    self.muse_extend_fly_pwl,
                 )
         k_paged = k_cache.view(
             -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
@@ -2107,7 +2112,7 @@ class AiterAttnBackend(AttentionBackend):
                 v_descale,
                 layer.scaling,
                 window=uni_window[0] + 1 if swa_gluon else 0,
-                **({"fold": True} if q_fold else {}),
+                **({"fold": True, "pwl": self.muse_extend_fly_pwl} if q_fold else {}),
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         unified_attention(
