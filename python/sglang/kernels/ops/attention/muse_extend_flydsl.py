@@ -20,6 +20,13 @@ One workgroup = (16-token query block, KV head) = 128 query columns (16 tokens x
     for the DMA of the stage being read. 16-byte chunks XOR-swizzled by row ((r>>1) + 2 (r>>3)) & 3: the b128 K
     reads and the transposed V reads are bank-conflict free.
   * Page ids are vector loads (SMEM loads placed after LDS DMAs get a conservative vmcnt(0)).
+
+``fold=True`` (opt-in; Q quantized by ``quantize_q_fp8(fold=...)``, which makes c = descale_q * descale_k * scale *
+log2(e) a power of two):
+  * The K Q^T MFMA forms the exponent argument itself: c is its scale operand (an E8M0 exponent) and the column's
+    offset bias - m its C operand, kept in 16 registers. The 32 packed fma of a tile are gone; the max, exp2 and
+    FP8 pack are unchanged, so P is the same arithmetic.
+  * Row sums accumulate over the whole kernel on two 16x16x128 MFMAs.
 See DEVLOG.md for the version history, measurements and dead ends.
 """
 
@@ -136,9 +143,12 @@ def _launcher(
     sc_th=SC_TH,
     sc_tgt=SC_TGT,
     ppb=1,
+    fold=False,
 ):
     # ppb: 16-row blocks per physical page (physical page = 16 ppb tokens; kv_s0 = physical page stride)
     # scheck: sum-checked lazy softmax (no per-tile max)
+    # fold: the K Q^T MFMA forms the exponent argument (c is a power of two), row sums on 16x16x128 MFMAs
+    assert not (fold and (scheck or sub != TILE))
     vsum = False  # row sums on the ones-MFMA (True: on the VALU, packed adds)
     exp_scale = float(scale) * LOG2E
     s1w = kv_s1 // 4
@@ -152,7 +162,7 @@ def _launcher(
     class Lds:
         kv: fx.Array[fx.Int8, nbuf * STAGE, 16]
 
-    @flyc.kernel(name="muse_extend_fly")
+    @flyc.kernel(name="muse_extend_fly_fold" if fold else "muse_extend_fly")
     def kernel(
         q: fx.Tensor,
         k: fx.Tensor,
@@ -214,6 +224,11 @@ def _launcher(
         inv_c = arith.divf(_f32(1.0), c_s)
         c_pair = _to_raw(
             fx.Vector.from_elements([fx.Float32(c_s), fx.Float32(c_s)], fx.Float32)
+        )
+        # fold: c is a power of two up to the rounding of the products above; the biased exponent of the nearest one
+        # is the E8M0 scale of the K Q^T MFMA (127 = 1)
+        kq_scale = arith.shrui(
+            arith.addi(arith.bitcast(T.i32, c_s), _i32c(0x00400000)), _i32c(23)
         )
 
         blk_end = (local * BQ + BQ < q_len).select(local * BQ + BQ, q_len)
@@ -359,10 +374,29 @@ def _launcher(
         zero16 = _to_raw(fx.full(16, 0.0, fx.Float32))
         ones8 = _to_raw(fx.full(8, 0x38383838, fx.Int32))  # FP8 e4m3 1.0 bytes
 
-        def mfma(a, b, acc):
+        def mfma(a, b, acc, a_scale=s127):
             return fx.rocdl.mfma_scale_f32_32x32x64_f8f6f4(
-                T.vec(16, T.f32), [a, b, acc, 0, 0, 0, s127, 0, s127]
+                T.vec(16, T.f32), [a, b, acc, 0, 0, 0, a_scale, 0, s127]
             )
+
+        def mfma16(a, b, acc):
+            return fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+                T.vec(4, T.f32), [a, b, acc, 0, 0, 0, s127, 0, s127]
+            )
+
+        # fold row sums: the 16x16x128 MFMA takes lane l as (row l % 16, K block l // 16) of A and (column l % 16,
+        # K block l // 16) of B. The packed P of lane l is column l % 32, key half l // 32, so K blocks 0 and 2 of
+        # MFMA column c are column c of P and blocks 1 and 3 are column c + 16. With ones in rows 0 and 8 over blocks
+        # 0 and 2 and in rows 4 and 12 over blocks 1 and 3, the first result register of lane l is the sum of its
+        # own column of P.
+        rs_row = lane % 16
+        rs_one = (rs_row % 4 == 0) & ((rs_row // 4) % 2 == (lane // 16) % 2)
+        ones16 = _to_raw(
+            fx.Vector.from_elements(
+                [rs_one.select(fx.Int32(0x38383838), fx.Int32(0))] * 8, fx.Int32
+            )
+        )
+        zero4 = _to_raw(fx.full(4, 0.0, fx.Float32))
 
         def softmax_step(j, stage_off, si, o_acc, negm, thr, l_run, masked, sc):
             # keys 64 * (mts * si) .. of the tile: mts row tiles of 32 keys
@@ -381,7 +415,11 @@ def _launcher(
                     for u in range_constexpr(2)
                 ]
                 kfr.append(_cat(parts[0], parts[1], 4))
-            s = [mfma(kfr[t], qf, zero16) for t in range_constexpr(mts)]
+            if fx.const_expr(fold):
+                # negm is the column's offset in 16 registers: the result is the exponent argument
+                s = [mfma(kfr[t], qf, negm, kq_scale) for t in range_constexpr(mts)]
+            else:
+                s = [mfma(kfr[t], qf, zero16) for t in range_constexpr(mts)]
             ninf = fx.Float32(float("-inf"))
             flat = []
             for t in range_constexpr(mts):
@@ -412,17 +450,35 @@ def _launcher(
             )
             if hit:
                 mxa = _allreduce32(mx, True)
-                m_old = arith.subf(_f32(bias), _to_raw(_vec(negm, 2)[0]))
-                mn = arith.maximumf(m_old, arith.mulf(mxa, c_s))
-                alpha = fx.rocdl.exp2(T.f32, arith.subf(m_old, mn))
-                nm = arith.subf(_f32(bias), mn)
-                negm = _to_raw(
-                    fx.Vector.from_elements(
-                        [fx.Float32(nm), fx.Float32(nm)], fx.Float32
+                if fx.const_expr(fold):
+                    # This tile's arguments carry the old offset. d: how far the column's max is above the running
+                    # max (0 for a column that stayed below; at the first update thr is M_INIT and the max is taken
+                    # as it is). The offset and this tile's arguments move by d, the sums so far shrink by 2^-d.
+                    top = _f32(bias + rescale)
+                    d = arith.maximumf(
+                        arith.subf(mxa, _f32(bias)), arith.subf(_to_raw(thr), top)
                     )
-                )
-                thr = arith.mulf(arith.addf(mn, _f32(rescale)), inv_c)
-                l_run = _to_raw(_vec(l_run, 2) * fx.Float32(alpha))
+                    alpha = fx.rocdl.exp2(
+                        T.f32, arith.negf(arith.maximumf(d, _f32(0.0)))
+                    )
+                    y0 = arith.subf(_to_raw(_vec(negm, 16)[0]), d)
+                    negm = _to_raw(
+                        fx.Vector.from_elements([fx.Float32(y0)] * 16, fx.Float32)
+                    )
+                    thr = top
+                    flat = [arith.subf(_to_raw(x), d) for x in flat]
+                else:
+                    m_old = arith.subf(_f32(bias), _to_raw(_vec(negm, 2)[0]))
+                    mn = arith.maximumf(m_old, arith.mulf(mxa, c_s))
+                    alpha = fx.rocdl.exp2(T.f32, arith.subf(m_old, mn))
+                    nm = arith.subf(_f32(bias), mn)
+                    negm = _to_raw(
+                        fx.Vector.from_elements(
+                            [fx.Float32(nm), fx.Float32(nm)], fx.Float32
+                        )
+                    )
+                    thr = arith.mulf(arith.addf(mn, _f32(rescale)), inv_c)
+                l_run = _to_raw(_vec(l_run, 4 if fold else 2) * fx.Float32(alpha))
                 o_acc = [_to_raw(_vec(o, 16) * fx.Float32(alpha)) for o in o_acc]
             # P = exp2(s c + bias - m_used): all exponent arguments first (in place over S; interleaving
             # fma -> exp through one temporary pair serializes on the trans-unit operand reads), then exp + pack
@@ -431,7 +487,10 @@ def _launcher(
                 pr = fx.Vector.from_elements(
                     [fx.Float32(flat[2 * i]), fx.Float32(flat[2 * i + 1])], fx.Float32
                 )
-                zs.append(_vec(fmath.fma(_to_raw(pr), c_pair, _to_raw(negm)), 2))
+                if fx.const_expr(fold):
+                    zs.append(pr)
+                else:
+                    zs.append(_vec(fmath.fma(_to_raw(pr), c_pair, _to_raw(negm)), 2))
             fx.rocdl.sched_barrier(0)
             words = []
             psum = None
@@ -470,7 +529,10 @@ def _launcher(
                     )
                 )
                 # row sums on the matrix core first (ones x P^T): their consumer then sits after the PV MFMAs
-                if fx.const_expr(not vsum):
+                if fx.const_expr(fold):
+                    # l_run is the accumulator of the row-sum MFMAs for the whole kernel
+                    l_run = mfma16(ones16, pb, l_run)
+                if fx.const_expr(not vsum and not fold):
                     lt = mfma(ones8, pb, zero16 if kq == 0 else lt)
                 for dt in range_constexpr(2):
                     rd = []
@@ -488,9 +550,9 @@ def _launcher(
                         rd.append(raw)
                     va = _cat(_cat(rd[0], rd[1], 2), _cat(rd[2], rd[3], 2), 4)
                     o_new[dt] = mfma(va, pb, o_new[dt])
-            if fx.const_expr(vsum):
+            if fx.const_expr(vsum and not fold):
                 l_run = _to_raw(_vec(l_run, 2) + psum)
-            else:
+            if fx.const_expr(not vsum and not fold):
                 l_run = _to_raw(
                     _vec(l_run, 2)
                     + fx.Vector.from_elements(
@@ -704,6 +766,11 @@ def _launcher(
         )
         thr0 = arith.mulf(_f32(M_INIT + rescale), inv_c)
         l0 = _to_raw(fx.full(2, 0.0, fx.Float32))
+        if fx.const_expr(fold):
+            # no offset and no running max yet: the first tile's MFMAs give s c and take the rescale path
+            nm0 = zero16
+            thr0 = _f32(M_INIT)
+            l0 = zero4
         init = [zero16, zero16, nm0, thr0, l0] + ids0
         # interior tiles in groups of nbuf with static LDS stages, then the rest with dynamic stages
         ngr = interior // nbuf
@@ -719,8 +786,11 @@ def _launcher(
             j = interior + fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
             fin2 = yield step(j, st, None, True)
         o_acc = list(fin2[0:2])
-        l_run = _vec(fin2[4], 2)
-        lsum = arith.addf(_to_raw(l_run[0]), _to_raw(l_run[1]))
+        if fx.const_expr(fold):
+            lsum = _to_raw(_vec(fin2[4], 4)[0])
+        else:
+            l_run = _vec(fin2[4], 2)
+            lsum = arith.addf(_to_raw(l_run[0]), _to_raw(l_run[1]))
         if fx.const_expr(vsum):
             lsum = _allreduce32(lsum, False)
         inv = arith.divf(descale[2], lsum)
@@ -802,6 +872,7 @@ def muse_extend_attention_fly(
     sc_th=440.0,
     sc_tgt=400.0,
     sum_check=False,
+    fold=False,
 ):
     """Causal full-attention extend: ``out [tokens, heads, 64]`` (BF16) from FP8 ``q`` and the paged FP8 cache
     (same contract as ``muse_extend_gluon.muse_extend_attention``).
@@ -809,7 +880,10 @@ def muse_extend_attention_fly(
     Defaults: P = 448 * exp2(s c - m) with m the running max (the rescale runs only when some score exceeds it,
     wave-uniform branch), as accurate as the Gluon kernel. ``sum_check=True``: opt-in faster variant without the
     per-tile max (P range proven by the ones-MFMA tile sum, rescale on overflow); ~3% faster at long prefixes,
-    rel-L2 up to ~5% higher than Gluon on peaky test data."""
+    rel-L2 up to ~5% higher than Gluon on peaky test data.
+
+    ``fold=True``: the K Q^T MFMA forms the exponent arguments (no packed fma; the same P arithmetic). ``q`` must come
+    from ``quantize_q_fp8(fold=(k_descale, scale))``: any other descale gives wrong scores."""
     import torch
 
     assert window == 0, "sliding window not implemented in the FlyDSL extend kernel"
@@ -863,6 +937,7 @@ def muse_extend_attention_fly(
             sc_th,
             sc_tgt,
             k_cache.shape[1] // PAGE,
+            bool(fold),
         ),
         q.view(torch.uint8),
         k_cache.view(torch.uint8),

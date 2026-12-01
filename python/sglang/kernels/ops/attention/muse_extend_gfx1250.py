@@ -311,10 +311,22 @@ def _q_fp8_kernel(
     tl.store(OUT + r[:, None] * W + c[None, :], q, mask=mask)
 
 
-def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8):
+def fold_q_descale(q_descale, k_descale, scale):
+    """The smallest Q descale not below ``q_descale`` that makes ``descale * k_descale * scale * log2(e)`` a power of
+    two, as the folded FlyDSL extend kernel needs. One-element fp32 tensors; no host sync."""
+    g = k_descale.reshape(1).to(torch.float32) * (float(scale) * LOG2E)
+    x = q_descale.reshape(1).to(torch.float32) * g
+    # exponent of the smallest power of two >= x, from the bits (x > 0)
+    e = (x.view(torch.int32) + 0x007FFFFF) >> 23
+    return (e << 23).view(torch.float32) / g
+
+
+def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8, fold=None):
     """Per-tensor FP8 E4M3 of the extend query ``q`` [tokens, heads * head_dim] (rows may be strided): returns
     ([tokens, heads, head_dim] FP8, descale [1] fp32), equal to ``(q.abs().amax().float() / 448).clamp_min(1e-12)``
-    and ``(q.float() / descale).to(fp8)`` in two passes instead of six torch kernels and a contiguous copy."""
+    and ``(q.float() / descale).to(fp8)`` in two passes instead of six torch kernels and a contiguous copy.
+
+    ``fold=(k_descale, scale)``: the descale is raised, by less than a factor of two, to ``fold_q_descale`` of it."""
     n, w = q.shape
     amax = torch.zeros(1, dtype=torch.float32, device=q.device)
     descale = torch.empty(1, dtype=torch.float32, device=q.device)
@@ -322,6 +334,9 @@ def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8):
     grid = (triton.cdiv(n, block_rows),)
     bw = triton.next_power_of_2(w)
     _q_absmax_kernel[grid](q, amax, n, q.stride(0), W=w, BW=bw, BLOCK_R=block_rows)
+    if fold is not None:
+        # the quantizing pass derives its descale from the value it is handed as the maximum
+        amax = fold_q_descale((amax * (1.0 / 448.0)).clamp_min(1e-12), *fold) * 448.0
     _q_fp8_kernel[grid](
         q, amax, out, descale, n, q.stride(0), W=w, BW=bw, BLOCK_R=block_rows
     )
